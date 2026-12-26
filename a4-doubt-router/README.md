@@ -1,49 +1,46 @@
-# A4 — Consistency.AI doubt router
+# A4 — Consistency.AI Doubt Router
 
-Classifies a student's question as `Python basics`, `DSA`, or `Aptitude`. The labelled CSV contains 72 original examples (24 per topic). This is a small demonstration dataset, not a production training corpus.
+Classifies a student's question into `Python basics`, `DSA`, or `Aptitude`, complete with a reproducible Jupyter notebook, CLI helper, and a Render-ready FastAPI web platform.
 
-## Run it
+- **GitHub:** https://github.com/ramyaveeramreddy2006-cloud/PROJECT
+- **Demo Account:** `demo@consistency.ai` / `demo1234`
+- **AI Tools Disclosure:** Built with assistance from Antigravity / OpenAI Codex for web UI boilerplate, code review, and documentation; dataset evaluation and ML modeling use `scikit-learn` and `pandas`.
 
-From this folder, create and activate a virtual environment, then install the dependencies:
+## What's Included
+
+- `questions.csv`: 72 labelled student questions (24 per topic).
+- `doubt_router.ipynb`: Stratified 75/25 split, TF-IDF + Logistic Regression, confusion matrix, and error analysis.
+- `router.py`: Standalone `route(question) -> topic` module and CLI.
+- `app.py`: Full FastAPI web app with:
+  - **Home** landing page with live metrics
+  - **Register / Login / Logout** (SQLite + salted PBKDF2 hashing + HttpOnly session cookies)
+  - **Confidence threshold flag** (`< 50%` warns for human mentor review)
+  - **Explainability** (top matching keywords/n-grams behind each prediction)
+  - **Feedback loop** (👍 / 👎 with topic correction saved to SQLite)
+  - **Model Evaluation tab**: confusion matrix, 3 misclassified examples, **Multinomial Naive Bayes vs. Logistic Regression** comparison, and **5-fold stratified cross-validation**
+  - **Dataset Explorer**: browse, filter, and search all 72 labelled questions
+
+## Run Locally
 
 ```powershell
-py -m venv .venv
-.venv\Scripts\Activate.ps1
+cd a4-doubt-router
 python -m pip install -r requirements.txt
-```
 
-Run a prediction:
-
-```powershell
+# CLI prediction
 python router.py "How do I reverse a linked list?"
+
+# Web app
+uvicorn app:app --reload
 ```
 
-Open `doubt_router.ipynb` in Jupyter and run all cells to see the held-out evaluation, confusion matrix, error examples, and callable `route(question)` function. `router.py` also exposes `route(question)` for use from another Python module.
+Open `http://127.0.0.1:8000` (API docs at `http://127.0.0.1:8000/docs`).
 
-## Evaluation
+## Deploy on Render
 
-The notebook uses a reproducible, stratified 75/25 train/test split (random state 42). The test set has 18 questions, six per class. Accuracy and the confusion matrix are calculated only on the held-out test set; the model is then refit on all 72 labelled examples for the final `route` helper.
+- **Root Directory:** `a4-doubt-router`
+- **Build Command:** `pip install -r requirements.txt`
+- **Start Command:** `uvicorn app:app --host 0.0.0.0 --port $PORT`
 
-Observed held-out accuracy: **0.611 (11/18 correct)**. Confusion matrix, with rows as actual labels and columns as predicted labels in the order Aptitude, DSA, Python basics:
+## Honest Limits & Next Steps
 
-```text
-                 predicted
-actual          Aptitude  DSA  Python basics
-Aptitude              6    0              0
-DSA                   1    3              2
-Python basics         0    4              2
-```
-
-Three actual mistakes from this split:
-
-| Question | Actual | Predicted | Likely reason |
-| --- | --- | --- | --- |
-| What does O(n log n) mean for a sorting algorithm? | DSA | Python basics | The training examples contain several Python questions about sorting lists; the model may weigh “sorting” more than the algorithmic complexity notation. |
-| What is a heap and how does a priority queue use it? | DSA | Python basics | “Queue” overlaps with beginner programming language, while the small corpus has few examples teaching heap/priority-queue vocabulary. |
-| What is dynamic programming and when is memoization useful? | DSA | Aptitude | “Programming” and numerical problem-solving language appear across labels; this TF-IDF model has little phrase-level context for distinguishing algorithm design from aptitude. |
-|
-These explanations are hypotheses about the errors, not additional measured results. The 61.1% score is weak, and 18 test examples make it noisy; the model needs a broader dataset before real use.
-
-## Limits and next steps
-
-The sample is small and written by one person, so its language and coverage are narrow. A held-out split of 18 examples gives a noisy estimate and does not establish real-world quality. TF-IDF misses meaning when students phrase a question differently or mix topics. Next I would collect consented, anonymized questions from more students, label them with a clear rubric and a second reviewer, add out-of-scope detection and confidence thresholds, and evaluate on a larger time-separated set before deployment.
+The labelled corpus has 72 questions (18 held-out test samples), so single-split accuracy is noisy — which is why the dashboard reports 5-fold cross-validation alongside the held-out split. Next steps: collect anonymized student doubts via the built-in feedback loop, add a second human reviewer, expand the dataset with multi-topic/ambiguous questions, and benchmark sentence embeddings once the corpus is larger.

@@ -50,16 +50,49 @@ def _compute_evaluation() -> dict[str, object]:
     )
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import precision_recall_fscore_support
+    from sklearn.model_selection import StratifiedKFold, cross_val_score
+    from sklearn.naive_bayes import MultinomialNB
     from sklearn.pipeline import Pipeline
 
-    eval_model = Pipeline(
-        [
-            ("tfidf", TfidfVectorizer(ngram_range=(1, 2), lowercase=True, strip_accents="unicode")),
-            ("classifier", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)),
-        ]
-    )
-    eval_model.fit(X_train, y_train)
-    preds = eval_model.predict(X_test)
+    cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+    models = {
+        "Logistic Regression (1-2 n-gram TF-IDF)": Pipeline(
+            [
+                ("tfidf", TfidfVectorizer(ngram_range=(1, 2), lowercase=True, strip_accents="unicode")),
+                ("classifier", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)),
+            ]
+        ),
+        "Multinomial Naive Bayes (1-gram TF-IDF)": Pipeline(
+            [
+                ("tfidf", TfidfVectorizer(ngram_range=(1, 1), lowercase=True, strip_accents="unicode")),
+                ("classifier", MultinomialNB()),
+            ]
+        ),
+    }
+
+    comparison = []
+    primary_preds = None
+    for name, pipe in models.items():
+        pipe.fit(X_train, y_train)
+        p = pipe.predict(X_test)
+        if primary_preds is None:
+            primary_preds = p
+        prec, rec, f1, _ = precision_recall_fscore_support(y_test, p, average="macro", zero_division=0)
+        cv_scores = cross_val_score(pipe, _df["question"], _df["topic"], cv=cv, scoring="accuracy")
+        comparison.append(
+            {
+                "model": name,
+                "accuracy_pct": round(float(accuracy_score(y_test, p)) * 100, 1),
+                "precision_pct": round(float(prec) * 100, 1),
+                "recall_pct": round(float(rec) * 100, 1),
+                "f1_pct": round(float(f1) * 100, 1),
+                "cv_mean_pct": round(float(cv_scores.mean()) * 100, 1),
+                "cv_std_pct": round(float(cv_scores.std()) * 100, 1),
+            }
+        )
+
+    preds = primary_preds
     labels = sorted(_df["topic"].unique().tolist())
     cm = confusion_matrix(y_test, preds, labels=labels).tolist()
     acc = round(float(accuracy_score(y_test, preds)), 3)
@@ -81,6 +114,7 @@ def _compute_evaluation() -> dict[str, object]:
         "total_dataset": int(len(_df)),
         "per_class": _df["topic"].value_counts().sort_index().to_dict(),
         "mistakes": mistakes,
+        "comparison": comparison,
     }
 
 
@@ -134,6 +168,20 @@ def init_db() -> None:
                 topic TEXT NOT NULL,
                 confidence REAL NOT NULL,
                 created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS feedback (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                history_id INTEGER,
+                user_id INTEGER,
+                is_correct INTEGER NOT NULL,
+                corrected_topic TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (history_id) REFERENCES history(id) ON DELETE SET NULL,
                 FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
             )
             """
@@ -202,6 +250,28 @@ class AuthLoginRequest(BaseModel):
 
 class RouteRequest(BaseModel):
     question: str
+
+
+class FeedbackRequest(BaseModel):
+    history_id: int | None = None
+    is_correct: bool
+    corrected_topic: str | None = None
+
+
+def _explain_prediction(text: str, predicted_topic: str, top_k: int = 5) -> list[str]:
+    """Return top contributing words/n-grams from the input text for the predicted topic."""
+    vectorizer = _model.named_steps["tfidf"]
+    clf = _model.named_steps["classifier"]
+    classes = list(clf.classes_)
+    class_idx = classes.index(predicted_topic)
+    vec = vectorizer.transform([text])
+    feature_names = vectorizer.get_feature_names_out()
+    coefs = clf.coef_[class_idx]
+    nz = vec.nonzero()[1]
+    scored = [(feature_names[i], float(vec[0, i] * coefs[i])) for i in nz]
+    scored = [item for item in scored if item[1] > 0]
+    scored.sort(key=lambda x: x[1], reverse=True)
+    return [term for term, _ in scored[:top_k]]
 
 
 @app.get("/health")
@@ -294,19 +364,50 @@ def route_question(
         for cls, p in sorted(zip(classes, probs), key=lambda x: x[1], reverse=True)
     }
     confidence = probabilities[prediction]
+    low_confidence = confidence < 50.0
+    routing_note = (
+        "Low confidence — needs human mentor review."
+        if low_confidence
+        else "Routed with sufficient confidence."
+    )
+    top_keywords = _explain_prediction(text, prediction)
 
     with get_conn() as conn:
-        conn.execute(
+        cur = conn.execute(
             "INSERT INTO history (user_id, question, topic, confidence, created_at) VALUES (?, ?, ?, ?, ?)",
             (user["id"] if user else None, text, prediction, confidence, datetime.now(timezone.utc).isoformat()),
         )
+        history_id = cur.lastrowid
 
     return {
+        "history_id": history_id,
         "question": text,
         "topic": prediction,
         "confidence": confidence,
+        "low_confidence": low_confidence,
+        "routing_note": routing_note,
+        "top_keywords": top_keywords,
         "probabilities": probabilities,
     }
+
+
+@app.post("/api/feedback")
+def api_feedback(
+    payload: FeedbackRequest,
+    user: dict | None = Depends(get_current_user),
+) -> dict[str, str]:
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO feedback (history_id, user_id, is_correct, corrected_topic, created_at) VALUES (?, ?, ?, ?, ?)",
+            (
+                payload.history_id,
+                user["id"] if user else None,
+                1 if payload.is_correct else 0,
+                payload.corrected_topic,
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+    return {"status": "saved"}
 
 
 @app.get("/api/history")
@@ -773,6 +874,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
           </div>
         </div>
         <div class="card" style="margin-top:20px;">
+          <h3>Model Comparison (Held-Out Test + 5-Fold Cross-Validation)</h3>
+          <p style="margin-bottom:12px;">Comparing baseline Multinomial Naive Bayes against our n-gram Logistic Regression classifier.</p>
+          <div style="overflow-x:auto;" id="eval-compare"></div>
+        </div>
+        <div class="card" style="margin-top:20px;">
           <h3>3 Misclassified Examples (Honest Error Analysis)</h3>
           <p style="margin-bottom:12px;">Examples from the held-out test split where the TF-IDF classifier predicted the wrong topic.</p>
           <div id="eval-mistakes"></div>
@@ -929,15 +1035,47 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <span>${pct}%</span>
         </div>
       `).join('');
+      const warnHtml = data.low_confidence
+        ? `<div style="margin-top:10px; padding:8px 10px; border-radius:8px; background:#fef3c7; color:#92400e; font-size:12px; font-weight:600;">&#9888; ${data.routing_note}</div>`
+        : '';
+      const kwHtml = (data.top_keywords && data.top_keywords.length)
+        ? `<div style="margin-top:12px; font-size:12px; color:var(--muted);">Top keywords: ${data.top_keywords.map(k => `<span class="chip" style="cursor:default; margin-left:4px;">${k}</span>`).join('')}</div>`
+        : '';
+      const fbHtml = `
+        <div id="fb-box" style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border); font-size:12px;">
+          <span>Was this prediction right?</span>
+          <button class="chip" type="button" onclick="sendFeedback(${data.history_id}, true, null)">&#128077; Yes</button>
+          <button class="chip" type="button" onclick="sendFeedback(${data.history_id}, false, 'Python basics')">&#128078; Python</button>
+          <button class="chip" type="button" onclick="sendFeedback(${data.history_id}, false, 'DSA')">&#128078; DSA</button>
+          <button class="chip" type="button" onclick="sendFeedback(${data.history_id}, false, 'Aptitude')">&#128078; Aptitude</button>
+        </div>
+      `;
       box.innerHTML = `
         <div style="display:flex; justify-content:space-between; align-items:center;">
           <span class="${badgeClass(data.topic)}">${data.topic}</span>
           <span style="font-size:13px; color:var(--muted);">Confidence: <strong>${data.confidence}%</strong></span>
         </div>
+        ${warnHtml}
         ${bars}
+        ${kwHtml}
+        ${fbHtml}
       `;
       box.style.display = 'block';
       loadHistory();
+    }
+
+    async function sendFeedback(historyId, isCorrect, correctedTopic) {
+      await fetch('/api/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ history_id: historyId, is_correct: isCorrect, corrected_topic: correctedTopic })
+      });
+      const fb = document.getElementById('fb-box');
+      if (fb) {
+        fb.innerHTML = isCorrect
+          ? '<span style="color:#166534; font-weight:600;">&#10003; Thanks for confirming! Feedback saved.</span>'
+          : `<span style="color:#1d4ed8; font-weight:600;">&#10003; Thanks! Suggested correction (${correctedTopic}) saved for retraining.</span>`;
+      }
     }
 
     async function loadHistory() {
@@ -977,6 +1115,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <p style="font-size:14px; margin-bottom:8px;"><strong>Held-out Accuracy:</strong> ${ev.accuracy_pct}% (${ev.correct}/${ev.total_test})</p>
         <p style="font-size:14px; margin-bottom:8px;"><strong>Total Dataset:</strong> ${ev.total_dataset} questions</p>
         <p style="font-size:14px;"><strong>Class Distribution:</strong> ${Object.entries(ev.per_class).map(([k, v]) => `${k}: ${v}`).join(' · ')}</p>
+      `;
+      document.getElementById('eval-compare').innerHTML = `
+        <table>
+          <thead><tr><th>Model</th><th>Test Acc</th><th>Macro P</th><th>Macro R</th><th>Macro F1</th><th>5-Fold CV (mean &plusmn; std)</th></tr></thead>
+          <tbody>
+            ${(ev.comparison || []).map(c => `
+              <tr>
+                <td><strong>${c.model}</strong></td>
+                <td>${c.accuracy_pct}%</td>
+                <td>${c.precision_pct}%</td>
+                <td>${c.recall_pct}%</td>
+                <td>${c.f1_pct}%</td>
+                <td>${c.cv_mean_pct}% &plusmn; ${c.cv_std_pct}%</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
       `;
       document.getElementById('eval-mistakes').innerHTML = `
         <table>
