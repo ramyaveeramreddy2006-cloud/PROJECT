@@ -1,15 +1,203 @@
-"""Render-ready FastAPI web demo for the Consistency.AI Doubt Router (A4)."""
+"""Consistency.AI Doubt Router (A4) — Production-style FastAPI web app.
+
+Features:
+- Home landing page with live project overview & metrics
+- User authentication (Register, Login, Logout) with SQLite + salted SHA-256 + HttpOnly session cookies
+- Protected Dashboard with:
+  - Interactive Doubt Router (TF-IDF + Logistic Regression) with probability bars
+  - Per-user routing history saved in SQLite
+  - Model Evaluation view (reproducible 75/25 stratified split accuracy, confusion matrix, error analysis)
+  - Dataset Explorer (all 72 labelled questions from questions.csv with filter & search)
+"""
 
 from __future__ import annotations
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import HTMLResponse
+import hashlib
+import os
+import secrets
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Iterator
+
+import pandas as pd
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
+from sklearn.metrics import accuracy_score, confusion_matrix
+from sklearn.model_selection import train_test_split
 
-from router import train_model
+from router import DATA_PATH, train_model
 
-app = FastAPI(title="Consistency.AI Doubt Router", version="1.0.0")
-_model = train_model()
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = Path(os.environ.get("DOUBT_ROUTER_DB", str(BASE_DIR / "doubt_router.db")))
+SESSION_COOKIE = "cai_session"
+
+app = FastAPI(title="Consistency.AI Doubt Router", version="2.0.0")
+_model = train_model(DATA_PATH)
+_df = pd.read_csv(DATA_PATH)
+
+
+def _compute_evaluation() -> dict[str, object]:
+    """Compute held-out 75/25 stratified split metrics matching doubt_router.ipynb."""
+    X_train, X_test, y_train, y_test = train_test_split(
+        _df["question"],
+        _df["topic"],
+        test_size=0.25,
+        random_state=42,
+        stratify=_df["topic"],
+    )
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import Pipeline
+
+    eval_model = Pipeline(
+        [
+            ("tfidf", TfidfVectorizer(ngram_range=(1, 2), lowercase=True, strip_accents="unicode")),
+            ("classifier", LogisticRegression(max_iter=1000, class_weight="balanced", random_state=42)),
+        ]
+    )
+    eval_model.fit(X_train, y_train)
+    preds = eval_model.predict(X_test)
+    labels = sorted(_df["topic"].unique().tolist())
+    cm = confusion_matrix(y_test, preds, labels=labels).tolist()
+    acc = round(float(accuracy_score(y_test, preds)), 3)
+    correct = int((preds == y_test.values).sum())
+    total = int(len(y_test))
+
+    mistakes = []
+    for q, actual, pred in zip(X_test.tolist(), y_test.tolist(), preds.tolist()):
+        if actual != pred and len(mistakes) < 3:
+            mistakes.append({"question": q, "actual": actual, "predicted": pred})
+
+    return {
+        "labels": labels,
+        "confusion_matrix": cm,
+        "accuracy": acc,
+        "accuracy_pct": round(acc * 100, 1),
+        "correct": correct,
+        "total_test": total,
+        "total_dataset": int(len(_df)),
+        "per_class": _df["topic"].value_counts().sort_index().to_dict(),
+        "mistakes": mistakes,
+    }
+
+
+_EVAL = _compute_evaluation()
+
+
+@contextmanager
+def get_conn() -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db() -> None:
+    with get_conn() as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                password_hash TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS sessions (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                question TEXT NOT NULL,
+                topic TEXT NOT NULL,
+                confidence REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+            )
+            """
+        )
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 100_000).hex()
+    return f"{salt}${digest}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        salt, _ = stored.split("$", 1)
+    except ValueError:
+        return False
+    return secrets.compare_digest(hash_password(password, salt), stored)
+
+
+def seed_demo_user() -> None:
+    with get_conn() as conn:
+        existing = conn.execute("SELECT id FROM users WHERE email = ?", ("demo@consistency.ai",)).fetchone()
+        if not existing:
+            conn.execute(
+                "INSERT INTO users (name, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                (
+                    "Demo Reviewer",
+                    "demo@consistency.ai",
+                    hash_password("demo1234"),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
+
+
+init_db()
+seed_demo_user()
+
+
+def get_current_user(session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE)) -> dict | None:
+    if not session_token:
+        return None
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT u.id, u.name, u.email
+            FROM sessions s
+            JOIN users u ON s.user_id = u.id
+            WHERE s.token = ?
+            """,
+            (session_token,),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+class AuthRegisterRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+
+
+class AuthLoginRequest(BaseModel):
+    email: str
+    password: str
 
 
 class RouteRequest(BaseModel):
@@ -21,8 +209,80 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/me")
+def api_me(user: dict | None = Depends(get_current_user)) -> dict[str, object]:
+    return {"authenticated": user is not None, "user": user}
+
+
+@app.post("/api/auth/register")
+def api_register(payload: AuthRegisterRequest, response: Response) -> dict[str, object]:
+    name = payload.name.strip()
+    email = payload.email.strip().lower()
+    password = payload.password
+    if len(name) < 2:
+        raise HTTPException(status_code=400, detail="Please enter your full name.")
+    if "@" not in email or "." not in email:
+        raise HTTPException(status_code=400, detail="Please enter a valid email address.")
+    if len(password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
+    now = datetime.now(timezone.utc).isoformat()
+    token = secrets.token_urlsafe(32)
+    with get_conn() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO users (name, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+                (name, email, hash_password(password), now),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(status_code=409, detail="Email is already registered.") from exc
+        user_id = cur.lastrowid
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
+            (token, user_id, now),
+        )
+
+    response.set_cookie(key=SESSION_COOKIE, value=token, httponly=True, samesite="lax", max_age=60 * 60 * 24 * 7)
+    return {"user": {"id": user_id, "name": name, "email": email}}
+
+
+@app.post("/api/auth/login")
+def api_login(payload: AuthLoginRequest, response: Response) -> dict[str, object]:
+    email = payload.email.strip().lower()
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT id, name, email, password_hash FROM users WHERE email = ?",
+            (email,),
+        ).fetchone()
+        if not row or not verify_password(payload.password, row["password_hash"]):
+            raise HTTPException(status_code=401, detail="Invalid email or password.")
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO sessions (token, user_id, created_at) VALUES (?, ?, ?)",
+            (token, row["id"], datetime.now(timezone.utc).isoformat()),
+        )
+
+    response.set_cookie(key=SESSION_COOKIE, value=token, httponly=True, samesite="lax", max_age=60 * 60 * 24 * 7)
+    return {"user": {"id": row["id"], "name": row["name"], "email": row["email"]}}
+
+
+@app.post("/api/auth/logout")
+def api_logout(
+    response: Response,
+    session_token: str | None = Cookie(default=None, alias=SESSION_COOKIE),
+) -> dict[str, str]:
+    if session_token:
+        with get_conn() as conn:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (session_token,))
+    response.delete_cookie(key=SESSION_COOKIE)
+    return {"status": "logged_out"}
+
+
 @app.post("/route")
-def route_question(payload: RouteRequest) -> dict[str, object]:
+def route_question(
+    payload: RouteRequest,
+    user: dict | None = Depends(get_current_user),
+) -> dict[str, object]:
     text = payload.question.strip()
     if not text:
         raise HTTPException(status_code=400, detail="Question must not be empty.")
@@ -33,27 +293,69 @@ def route_question(payload: RouteRequest) -> dict[str, object]:
         cls: round(float(p) * 100, 1)
         for cls, p in sorted(zip(classes, probs), key=lambda x: x[1], reverse=True)
     }
+    confidence = probabilities[prediction]
+
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO history (user_id, question, topic, confidence, created_at) VALUES (?, ?, ?, ?, ?)",
+            (user["id"] if user else None, text, prediction, confidence, datetime.now(timezone.utc).isoformat()),
+        )
+
     return {
         "question": text,
         "topic": prediction,
+        "confidence": confidence,
         "probabilities": probabilities,
     }
 
 
-@app.get("/", response_class=HTMLResponse)
-def index() -> str:
-    return """<!DOCTYPE html>
+@app.get("/api/history")
+def api_history(user: dict | None = Depends(get_current_user)) -> dict[str, object]:
+    if not user:
+        raise HTTPException(status_code=401, detail="Please log in to view your history.")
+    with get_conn() as conn:
+        rows = conn.execute(
+            "SELECT id, question, topic, confidence, created_at FROM history WHERE user_id = ? ORDER BY id DESC LIMIT 30",
+            (user["id"],),
+        ).fetchall()
+    return {"items": [dict(r) for r in rows]}
+
+
+@app.get("/api/evaluation")
+def api_evaluation() -> dict[str, object]:
+    return _EVAL
+
+
+@app.get("/api/dataset")
+def api_dataset(topic: str = "", q: str = "") -> dict[str, object]:
+    df = _df.copy()
+    if topic and topic != "All":
+        df = df[df["topic"] == topic]
+    if q.strip():
+        df = df[df["question"].str.contains(q.strip(), case=False, na=False)]
+    rows = df.to_dict(orient="records")
+    return {"count": len(rows), "items": rows}
+
+
+HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Consistency.AI — Doubt Router</title>
+  <title>Consistency.AI — Doubt Router Platform</title>
   <style>
     :root {
       --blue: #2563EB;
+      --blue-dark: #1d4ed8;
       --sky: #4FB3F0;
       --ink: #0B1220;
+      --muted: #475569;
       --bg: #F2F5FD;
+      --card: #FFFFFF;
+      --border: #E2E8F0;
+      --ok: #10B981;
+      --warn: #F59E0B;
+      --err: #EF4444;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -61,52 +363,206 @@ def index() -> str:
       background: var(--bg);
       color: var(--ink);
       min-height: 100vh;
+    }
+    header.nav {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-inner {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 14px 20px;
       display: flex;
       align-items: center;
-      justify-content: center;
-      padding: 24px;
+      justify-content: space-between;
+      gap: 16px;
     }
-    .card {
-      background: #fff;
-      width: 100%;
-      max-width: 640px;
-      border-radius: 16px;
-      padding: 32px;
-      box-shadow: 0 12px 32px rgba(11, 18, 32, 0.08);
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 800;
+      font-size: 18px;
+      color: var(--ink);
+      cursor: pointer;
     }
-    .badge {
-      display: inline-block;
-      background: rgba(37, 99, 235, 0.1);
-      color: var(--blue);
+    .brand-dot {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, var(--blue), var(--sky));
+      display: grid;
+      place-items: center;
+      color: #fff;
+      font-size: 15px;
+      font-weight: 800;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .btn {
+      border: 1px solid transparent;
+      border-radius: 10px;
+      padding: 8px 14px;
+      font-size: 14px;
       font-weight: 600;
-      font-size: 12px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      margin-bottom: 12px;
+      cursor: pointer;
+      transition: all 0.15s ease;
     }
-    h1 { font-size: 26px; margin-bottom: 8px; }
-    p.sub { color: #475569; font-size: 15px; margin-bottom: 20px; line-height: 1.5; }
-    textarea {
+    .btn-ghost { background: transparent; color: var(--ink); }
+    .btn-ghost:hover { background: var(--bg); }
+    .btn-outline { background: #fff; border-color: var(--border); color: var(--ink); }
+    .btn-outline:hover { border-color: var(--blue); color: var(--blue); }
+    .btn-primary { background: var(--blue); color: #fff; }
+    .btn-primary:hover { background: var(--blue-dark); }
+    .btn-danger { background: #fee2e2; color: #b91c1c; }
+    .btn-danger:hover { background: #fecaca; }
+
+    .container { max-width: 1120px; margin: 0 auto; padding: 28px 20px 60px; }
+    .view { display: none; }
+    .view.active { display: block; }
+
+    .hero {
+      background: linear-gradient(135deg, #0B1220 0%, #1e3a8a 65%, #2563EB 100%);
+      color: #fff;
+      border-radius: 20px;
+      padding: 48px 36px;
+      display: grid;
+      grid-template-columns: 1.3fr 1fr;
+      gap: 32px;
+      align-items: center;
+      box-shadow: 0 20px 48px rgba(11, 18, 32, 0.18);
+    }
+    @media (max-width: 820px) {
+      .hero { grid-template-columns: 1fr; padding: 32px 24px; }
+    }
+    .pill {
+      display: inline-block;
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(79, 179, 240, 0.2);
+      color: #dbeafe;
+      font-size: 12px;
+      font-weight: 600;
+      margin-bottom: 14px;
+    }
+    .hero h1 { font-size: clamp(28px, 4vw, 42px); line-height: 1.12; margin-bottom: 14px; }
+    .hero p { color: #dbeafe; font-size: 16px; line-height: 1.6; margin-bottom: 24px; }
+    .hero-actions { display: flex; gap: 12px; flex-wrap: wrap; }
+    .hero-stats {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 14px;
+    }
+    .stat-glass {
+      background: rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    .stat-glass .num { font-size: 28px; font-weight: 800; color: #fff; }
+    .stat-glass .lbl { font-size: 13px; color: #cbd5e1; margin-top: 4px; }
+
+    .features {
+      margin-top: 28px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+    }
+    @media (max-width: 820px) { .features { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 24px;
+      box-shadow: 0 8px 24px rgba(11, 18, 32, 0.04);
+    }
+    .card h3 { font-size: 17px; margin-bottom: 8px; }
+    .card p { font-size: 14px; color: var(--muted); line-height: 1.55; }
+
+    .auth-wrap { max-width: 440px; margin: 32px auto; }
+    .auth-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: var(--bg);
+      padding: 4px;
+      border-radius: 12px;
+      margin-bottom: 20px;
+    }
+    .auth-tab {
+      border: none;
+      background: transparent;
+      padding: 10px;
+      font-weight: 600;
+      border-radius: 9px;
+      cursor: pointer;
+      color: var(--muted);
+    }
+    .auth-tab.active { background: #fff; color: var(--ink); box-shadow: 0 2px 6px rgba(0,0,0,0.06); }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+    .field input, textarea, select {
       width: 100%;
-      min-height: 96px;
-      padding: 12px 14px;
+      padding: 10px 12px;
       border: 1.5px solid #cbd5e1;
       border-radius: 10px;
-      font-size: 15px;
+      font-size: 14px;
       font-family: inherit;
-      resize: vertical;
-      margin-bottom: 12px;
+      background: #fff;
     }
-    textarea:focus { outline: none; border-color: var(--blue); }
-    .examples {
+    .field input:focus, textarea:focus, select:focus { outline: none; border-color: var(--blue); }
+    .alert {
+      padding: 10px 12px;
+      border-radius: 10px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      display: none;
+    }
+    .alert.err { background: #fee2e2; color: #991b1b; display: block; }
+    .alert.ok { background: #dcfce7; color: #166534; display: block; }
+
+    .dash-top {
       display: flex;
+      justify-content: space-between;
+      align-items: center;
       flex-wrap: wrap;
-      gap: 8px;
-      margin-bottom: 16px;
+      gap: 12px;
+      margin-bottom: 20px;
     }
+    .subtabs {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+    .subtab {
+      border: 1px solid var(--border);
+      background: #fff;
+      padding: 9px 16px;
+      border-radius: 10px;
+      font-weight: 600;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    .subtab.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+
+    .router-grid {
+      display: grid;
+      grid-template-columns: 1.2fr 0.8fr;
+      gap: 20px;
+    }
+    @media (max-width: 860px) { .router-grid { grid-template-columns: 1fr; } }
+
+    .chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 16px; }
     .chip {
       background: var(--bg);
-      color: var(--ink);
       border: 1px solid #cbd5e1;
       border-radius: 999px;
       padding: 6px 12px;
@@ -114,79 +570,345 @@ def index() -> str:
       cursor: pointer;
     }
     .chip:hover { border-color: var(--blue); color: var(--blue); }
-    button.primary {
-      width: 100%;
-      background: var(--blue);
-      color: #fff;
-      border: none;
-      border-radius: 10px;
-      padding: 12px;
-      font-size: 15px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button.primary:hover { background: #1d4ed8; }
-    .result {
-      margin-top: 20px;
-      padding: 16px;
+
+    .result-box {
+      margin-top: 18px;
+      padding: 18px;
       border-radius: 12px;
       background: var(--bg);
       border: 1px solid #dbeafe;
       display: none;
     }
-    .topic {
-      font-size: 20px;
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
       font-weight: 700;
-      color: var(--blue);
-      margin-bottom: 12px;
     }
+    .badge-python { background: #dbeafe; color: #1d4ed8; }
+    .badge-dsa { background: #dcfce7; color: #166534; }
+    .badge-aptitude { background: #fef3c7; color: #92400e; }
+
     .bar-row {
       display: grid;
       grid-template-columns: 120px 1fr 48px;
       align-items: center;
       gap: 10px;
       font-size: 13px;
-      margin-bottom: 8px;
+      margin-top: 10px;
     }
-    .track {
-      height: 8px;
-      background: #dbeafe;
-      border-radius: 999px;
-      overflow: hidden;
+    .track { height: 9px; background: #dbeafe; border-radius: 999px; overflow: hidden; }
+    .fill { height: 100%; background: linear-gradient(90deg, var(--blue), var(--sky)); border-radius: 999px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { background: var(--bg); font-weight: 700; color: var(--ink); }
+    .cm-cell { text-align: center; font-weight: 700; }
+    .cm-diag { background: #dbeafe; color: #1d4ed8; }
+    .history-item {
+      padding: 12px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 10px;
+      background: #fff;
     }
-    .fill {
-      height: 100%;
-      background: linear-gradient(90deg, var(--blue), var(--sky));
-      border-radius: 999px;
+    .history-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
     }
   </style>
 </head>
 <body>
-  <main class="card">
-    <span class="badge">A4 · AI/ML Developer Assignment</span>
-    <h1>Consistency.AI Doubt Router</h1>
-    <p class="sub">
-      Enter a student question below. A TF-IDF + Logistic Regression classifier routes it to
-      <strong>Python basics</strong>, <strong>DSA</strong>, or <strong>Aptitude</strong>.
-    </p>
-    <textarea id="question" placeholder="e.g., How do I reverse a linked list?"></textarea>
-    <div class="examples">
-      <button class="chip" type="button" onclick="setQ('What is the difference between a list and a tuple in Python?')">Python example</button>
-      <button class="chip" type="button" onclick="setQ('How does binary search find an element in O(log n)?')">DSA example</button>
-      <button class="chip" type="button" onclick="setQ('A train travels 120 km in 2 hours. What is its average speed?')">Aptitude example</button>
+  <header class="nav">
+    <div class="nav-inner">
+      <div class="brand" onclick="showView('home')">
+        <span class="brand-dot">C</span>
+        <span>Consistency.AI Doubt Router</span>
+      </div>
+      <div class="nav-links" id="nav-links"></div>
     </div>
-    <button class="primary" type="button" onclick="routeQuestion()">Route Question</button>
-    <div id="result" class="result">
-      <div class="topic" id="topic"></div>
-      <div id="probs"></div>
-    </div>
+  </header>
+
+  <main class="container">
+    <!-- HOME VIEW -->
+    <section id="view-home" class="view active">
+      <div class="hero">
+        <div>
+          <span class="pill">A4 · AI/ML Developer Assignment · Live on Render</span>
+          <h1>Intelligent Student Doubt Routing</h1>
+          <p>
+            Automatically classify student questions into <strong>Python basics</strong>, <strong>DSA</strong>,
+            or <strong>Aptitude</strong> using a reproducible TF-IDF + Logistic Regression pipeline with
+            transparent evaluation, confidence scores, and per-user history.
+          </p>
+          <div class="hero-actions">
+            <button class="btn btn-primary" onclick="goDashboardOrLogin()">Open Dashboard</button>
+            <button class="btn btn-outline" onclick="showView('login')">Sign In / Demo</button>
+          </div>
+        </div>
+        <div class="hero-stats">
+          <div class="stat-glass">
+            <div class="num">72</div>
+            <div class="lbl">Labelled Questions (24/class)</div>
+          </div>
+          <div class="stat-glass">
+            <div class="num" id="home-acc">61.1%</div>
+            <div class="lbl">Held-out Test Accuracy</div>
+          </div>
+          <div class="stat-glass">
+            <div class="num">3</div>
+            <div class="lbl">Course Topic Queues</div>
+          </div>
+          <div class="stat-glass">
+            <div class="num">REST</div>
+            <div class="lbl">Live /route JSON API</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="features">
+        <div class="card">
+          <h3>Real-Time Doubt Classifier</h3>
+          <p>Powered by n-gram TF-IDF vectorization (1–2 grams) and balanced Logistic Regression with probability breakdowns for every prediction.</p>
+        </div>
+        <div class="card">
+          <h3>Honest Model Evaluation</h3>
+          <p>Inspect the reproducible 75/25 stratified train/test split, confusion matrix, and real misclassified examples directly in the dashboard.</p>
+        </div>
+        <div class="card">
+          <h3>Accounts &amp; Persistent History</h3>
+          <p>Includes full Register, Login, and Logout flows backed by SQLite with salted PBKDF2 password hashing and HttpOnly session cookies.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- LOGIN / REGISTER VIEW -->
+    <section id="view-login" class="view">
+      <div class="auth-wrap card">
+        <div class="auth-tabs">
+          <button class="auth-tab active" id="tab-login" onclick="setAuthMode('login')">Sign In</button>
+          <button class="auth-tab" id="tab-register" onclick="setAuthMode('register')">Create Account</button>
+        </div>
+        <div id="auth-alert" class="alert"></div>
+
+        <form id="auth-form" onsubmit="submitAuth(event)">
+          <div class="field" id="name-field" style="display:none;">
+            <label for="auth-name">Full Name</label>
+            <input id="auth-name" type="text" placeholder="Veeramreddy Ramya" />
+          </div>
+          <div class="field">
+            <label for="auth-email">Email</label>
+            <input id="auth-email" type="email" required placeholder="you@example.com" />
+          </div>
+          <div class="field">
+            <label for="auth-password">Password</label>
+            <input id="auth-password" type="password" required placeholder="At least 6 characters" />
+          </div>
+          <button class="btn btn-primary" style="width:100%;" type="submit" id="auth-submit">Sign In</button>
+        </form>
+
+        <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border); font-size:13px; color:var(--muted);">
+          <strong>Quick Reviewer Access:</strong>
+          <button class="btn btn-outline" style="width:100%; margin-top:8px;" type="button" onclick="fillDemo()">
+            Use Demo Account (demo@consistency.ai / demo1234)
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- DASHBOARD VIEW -->
+    <section id="view-dashboard" class="view">
+      <div class="dash-top">
+        <div>
+          <h2 id="dash-greeting">Dashboard</h2>
+          <p style="color:var(--muted); font-size:14px;">Classify doubts, inspect model evaluation, and explore the training dataset.</p>
+        </div>
+        <button class="btn btn-danger" onclick="logout()">Log Out</button>
+      </div>
+
+      <div class="subtabs">
+        <button class="subtab active" id="subtab-router" onclick="setDashTab('router')">Doubt Router</button>
+        <button class="subtab" id="subtab-eval" onclick="setDashTab('eval')">Model Evaluation</button>
+        <button class="subtab" id="subtab-dataset" onclick="setDashTab('dataset')">Dataset Explorer (72)</button>
+      </div>
+
+      <!-- ROUTER PANEL -->
+      <div id="panel-router" class="router-grid">
+        <div class="card">
+          <h3>Ask / Route a Student Doubt</h3>
+          <p style="margin-bottom:12px;">Type any student question to get its topic and model probability breakdown.</p>
+          <textarea id="question-input" rows="4" placeholder="e.g., How do I reverse a linked list in Python?"></textarea>
+          <div class="chips">
+            <button class="chip" type="button" onclick="setQuestion('What is the difference between a list and a tuple in Python?')">Python example</button>
+            <button class="chip" type="button" onclick="setQuestion('How does binary search achieve O(log n) time complexity?')">DSA example</button>
+            <button class="chip" type="button" onclick="setQuestion('A train travels 120 km in 2 hours. What is its average speed?')">Aptitude example</button>
+          </div>
+          <button class="btn btn-primary" style="width:100%;" onclick="runRoute()">Route Question</button>
+          <div id="route-result" class="result-box"></div>
+        </div>
+
+        <div class="card">
+          <h3>Your Recent History</h3>
+          <p style="margin-bottom:12px;">Saved per account in SQLite.</p>
+          <div id="history-list" style="font-size:13px; color:var(--muted);">No routed questions yet.</div>
+        </div>
+      </div>
+
+      <!-- EVALUATION PANEL -->
+      <div id="panel-eval" style="display:none;">
+        <div class="router-grid">
+          <div class="card">
+            <h3>Held-Out Confusion Matrix (75/25 Split)</h3>
+            <p style="margin-bottom:14px;">Rows = Actual topic, Columns = Predicted topic. Evaluated with <code>random_state=42</code>.</p>
+            <div id="eval-cm"></div>
+          </div>
+          <div class="card">
+            <h3>Summary Metrics</h3>
+            <div id="eval-summary" style="margin-top:12px;"></div>
+          </div>
+        </div>
+        <div class="card" style="margin-top:20px;">
+          <h3>3 Misclassified Examples (Honest Error Analysis)</h3>
+          <p style="margin-bottom:12px;">Examples from the held-out test split where the TF-IDF classifier predicted the wrong topic.</p>
+          <div id="eval-mistakes"></div>
+        </div>
+      </div>
+
+      <!-- DATASET PANEL -->
+      <div id="panel-dataset" class="card" style="display:none;">
+        <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:14px;">
+          <select id="ds-topic" style="max-width:200px;" onchange="loadDataset()">
+            <option value="All">All Topics</option>
+            <option value="Python basics">Python basics</option>
+            <option value="DSA">DSA</option>
+            <option value="Aptitude">Aptitude</option>
+          </select>
+          <input id="ds-search" type="text" placeholder="Search questions..." style="max-width:300px;" oninput="loadDataset()" />
+          <span id="ds-count" style="align-self:center; font-size:13px; color:var(--muted);"></span>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th style="width:60px;">#</th><th>Question</th><th style="width:150px;">Topic</th></tr></thead>
+            <tbody id="ds-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
   </main>
+
   <script>
-    function setQ(text) {
-      document.getElementById('question').value = text;
+    let currentUser = null;
+    let authMode = 'login';
+
+    function badgeClass(topic) {
+      if (topic === 'Python basics') return 'badge badge-python';
+      if (topic === 'DSA') return 'badge badge-dsa';
+      return 'badge badge-aptitude';
     }
-    async function routeQuestion() {
-      const q = document.getElementById('question').value.trim();
+
+    function renderNav() {
+      const el = document.getElementById('nav-links');
+      if (currentUser) {
+        el.innerHTML = `
+          <button class="btn btn-ghost" onclick="showView('home')">Home</button>
+          <button class="btn btn-primary" onclick="showView('dashboard')">Dashboard</button>
+          <button class="btn btn-outline" onclick="logout()">Logout (${currentUser.name})</button>
+        `;
+      } else {
+        el.innerHTML = `
+          <button class="btn btn-ghost" onclick="showView('home')">Home</button>
+          <button class="btn btn-outline" onclick="setAuthMode('login'); showView('login')">Login</button>
+          <button class="btn btn-primary" onclick="setAuthMode('register'); showView('login')">Sign Up</button>
+        `;
+      }
+    }
+
+    function showView(name) {
+      if (name === 'dashboard' && !currentUser) {
+        showView('login');
+        return;
+      }
+      document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+      document.getElementById('view-' + name).classList.add('active');
+      if (name === 'dashboard') {
+        document.getElementById('dash-greeting').textContent = `Welcome, ${currentUser.name}`;
+        loadHistory();
+        loadEval();
+        loadDataset();
+      }
+    }
+
+    function goDashboardOrLogin() {
+      showView(currentUser ? 'dashboard' : 'login');
+    }
+
+    function setAuthMode(mode) {
+      authMode = mode;
+      document.getElementById('tab-login').classList.toggle('active', mode === 'login');
+      document.getElementById('tab-register').classList.toggle('active', mode === 'register');
+      document.getElementById('name-field').style.display = mode === 'register' ? 'block' : 'none';
+      document.getElementById('auth-submit').textContent = mode === 'register' ? 'Create Account' : 'Sign In';
+      const alertEl = document.getElementById('auth-alert');
+      alertEl.className = 'alert';
+      alertEl.textContent = '';
+    }
+
+    function fillDemo() {
+      setAuthMode('login');
+      document.getElementById('auth-email').value = 'demo@consistency.ai';
+      document.getElementById('auth-password').value = 'demo1234';
+    }
+
+    async function submitAuth(e) {
+      e.preventDefault();
+      const alertEl = document.getElementById('auth-alert');
+      const email = document.getElementById('auth-email').value.trim();
+      const password = document.getElementById('auth-password').value;
+      const body = authMode === 'register'
+        ? { name: document.getElementById('auth-name').value.trim(), email, password }
+        : { email, password };
+
+      const res = await fetch(authMode === 'register' ? '/api/auth/register' : '/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        alertEl.textContent = data.detail || 'Authentication failed';
+        alertEl.className = 'alert err';
+        return;
+      }
+      currentUser = data.user;
+      renderNav();
+      showView('dashboard');
+    }
+
+    async function logout() {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      currentUser = null;
+      renderNav();
+      showView('home');
+    }
+
+    function setDashTab(tab) {
+      ['router', 'eval', 'dataset'].forEach(t => {
+        document.getElementById('subtab-' + t).classList.toggle('active', t === tab);
+        document.getElementById('panel-' + t).style.display = t === tab ? (t === 'router' ? 'grid' : 'block') : 'none';
+      });
+    }
+
+    function setQuestion(text) {
+      document.getElementById('question-input').value = text;
+    }
+
+    async function runRoute() {
+      const q = document.getElementById('question-input').value.trim();
       if (!q) return;
       const res = await fetch('/route', {
         method: 'POST',
@@ -194,22 +916,109 @@ def index() -> str:
         body: JSON.stringify({ question: q })
       });
       const data = await res.json();
+      const box = document.getElementById('route-result');
       if (!res.ok) {
-        alert(data.detail || 'Error routing question');
+        box.innerHTML = `<span style="color:#b91c1c;">${data.detail || 'Error'}</span>`;
+        box.style.display = 'block';
         return;
       }
-      document.getElementById('topic').textContent = 'Predicted Topic: ' + data.topic;
-      const probsEl = document.getElementById('probs');
-      probsEl.innerHTML = Object.entries(data.probabilities).map(([cls, pct]) => `
+      const bars = Object.entries(data.probabilities).map(([cls, pct]) => `
         <div class="bar-row">
           <span>${cls}</span>
           <div class="track"><div class="fill" style="width:${pct}%"></div></div>
           <span>${pct}%</span>
         </div>
       `).join('');
-      document.getElementById('result').style.display = 'block';
+      box.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+          <span class="${badgeClass(data.topic)}">${data.topic}</span>
+          <span style="font-size:13px; color:var(--muted);">Confidence: <strong>${data.confidence}%</strong></span>
+        </div>
+        ${bars}
+      `;
+      box.style.display = 'block';
+      loadHistory();
     }
+
+    async function loadHistory() {
+      if (!currentUser) return;
+      const res = await fetch('/api/history');
+      if (!res.ok) return;
+      const data = await res.json();
+      const el = document.getElementById('history-list');
+      if (!data.items.length) {
+        el.innerHTML = 'No routed questions yet. Try one on the left!';
+        return;
+      }
+      el.innerHTML = data.items.map(item => `
+        <div class="history-item">
+          <div style="color:var(--ink); font-size:13px;">${item.question}</div>
+          <div class="history-meta">
+            <span class="${badgeClass(item.topic)}">${item.topic}</span>
+            <span>${item.confidence}%</span>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    async function loadEval() {
+      const res = await fetch('/api/evaluation');
+      const ev = await res.json();
+      document.getElementById('home-acc').textContent = ev.accuracy_pct + '%';
+      const head = `<tr><th>Actual \\ Pred</th>${ev.labels.map(l => `<th style="text-align:center;">${l}</th>`).join('')}</tr>`;
+      const body = ev.confusion_matrix.map((row, i) => `
+        <tr>
+          <td><strong>${ev.labels[i]}</strong></td>
+          ${row.map((val, j) => `<td class="cm-cell ${i === j ? 'cm-diag' : ''}">${val}</td>`).join('')}
+        </tr>
+      `).join('');
+      document.getElementById('eval-cm').innerHTML = `<table><thead>${head}</thead><tbody>${body}</tbody></table>`;
+      document.getElementById('eval-summary').innerHTML = `
+        <p style="font-size:14px; margin-bottom:8px;"><strong>Held-out Accuracy:</strong> ${ev.accuracy_pct}% (${ev.correct}/${ev.total_test})</p>
+        <p style="font-size:14px; margin-bottom:8px;"><strong>Total Dataset:</strong> ${ev.total_dataset} questions</p>
+        <p style="font-size:14px;"><strong>Class Distribution:</strong> ${Object.entries(ev.per_class).map(([k, v]) => `${k}: ${v}`).join(' · ')}</p>
+      `;
+      document.getElementById('eval-mistakes').innerHTML = `
+        <table>
+          <thead><tr><th>Question</th><th>Actual</th><th>Predicted</th></tr></thead>
+          <tbody>
+            ${ev.mistakes.map(m => `
+              <tr>
+                <td>${m.question}</td>
+                <td><span class="${badgeClass(m.actual)}">${m.actual}</span></td>
+                <td><span class="${badgeClass(m.predicted)}">${m.predicted}</span></td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
+    }
+
+    async function loadDataset() {
+      const topic = document.getElementById('ds-topic').value;
+      const q = document.getElementById('ds-search').value;
+      const res = await fetch(`/api/dataset?topic=${encodeURIComponent(topic)}&q=${encodeURIComponent(q)}`);
+      const data = await res.json();
+      document.getElementById('ds-count').textContent = `${data.count} question(s)`;
+      document.getElementById('ds-body').innerHTML = data.items.map((r, i) => `
+        <tr><td>${i + 1}</td><td>${r.question}</td><td><span class="${badgeClass(r.topic)}">${r.topic}</span></td></tr>
+      `).join('');
+    }
+
+    async function init() {
+      const res = await fetch('/api/me');
+      const data = await res.json();
+      currentUser = data.user;
+      renderNav();
+      loadEval();
+    }
+    init();
   </script>
 </body>
 </html>
 """
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    return HTML_PAGE
