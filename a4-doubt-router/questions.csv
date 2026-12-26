@@ -1,0 +1,73 @@
+question,topic
+How do I print Hello World in Python?,Python basics
+What is the difference between a list and a tuple?,Python basics
+How can I define a function with a default parameter?,Python basics
+Why does Python use indentation inside an if statement?,Python basics
+How do I convert a string to an integer safely?,Python basics
+What does a for loop over range(5) do?,Python basics
+How can I read a text file one line at a time?,Python basics
+What is a dictionary and how do I look up a key?,Python basics
+How do I handle an exception with try and except?,Python basics
+How can I add an item to the end of a list?,Python basics
+What is a Python module and how do I import one?,Python basics
+How do I check whether a value is None?,Python basics
+What does list slicing numbers[1:4] return?,Python basics
+How can I write a function that returns two values?,Python basics
+What is the difference between == and is in Python?,Python basics
+How do I create a set and remove duplicate values?,Python basics
+Why does my variable inside a function not change the outer variable?,Python basics
+How can I format a number to two decimal places?,Python basics
+What is a list comprehension for filtering even values?,Python basics
+How do I install and import a package with pip?,Python basics
+How can I sort a Python list of names alphabetically?,Python basics
+What does the append method return in Python?,Python basics
+How do I use enumerate to get an index in a loop?,Python basics
+Why am I getting an IndexError from a list?,Python basics
+How do I find an element in an unsorted array?,DSA
+What is the time complexity of binary search?,DSA
+How can I reverse a linked list iteratively?,DSA
+When should I use a stack instead of a queue?,DSA
+How do I detect a cycle in a linked list?,DSA
+What is the difference between BFS and DFS?,DSA
+How can I find the shortest path in an unweighted graph?,DSA
+What is the average lookup complexity of a hash table?,DSA
+How do I merge two sorted arrays efficiently?,DSA
+What is a heap and how does a priority queue use it?,DSA
+How can I traverse a binary tree in preorder?,DSA
+What is dynamic programming and when is memoization useful?,DSA
+How do I find the maximum subarray sum?,DSA
+What is the worst case complexity of quicksort?,DSA
+How can I remove duplicates from a sorted linked list?,DSA
+What is an adjacency list representation of a graph?,DSA
+How do two pointers help find a pair with a target sum?,DSA
+How can I check balanced parentheses using a stack?,DSA
+What is the difference between an array and a linked list?,DSA
+How do I find the height of a binary search tree?,DSA
+How can I sort an array of integers in ascending order?,DSA
+What does O(n log n) mean for a sorting algorithm?,DSA
+How do I implement a queue using two stacks?,DSA
+Why is searching a sorted array faster with binary search?,DSA
+If a shirt costs 800 rupees and has a 25 percent discount what is the price?,Aptitude
+What is the next number in the sequence 2 6 12 20 30?,Aptitude
+If five workers finish a task in six days how long for ten workers?,Aptitude
+Find the average of 12 18 20 and 30.,Aptitude
+A train travels 150 km in 3 hours what is its speed?,Aptitude
+What is the simple interest on 5000 at 8 percent for two years?,Aptitude
+If the ratio of boys to girls is 3 to 2 and there are 25 students how many are boys?,Aptitude
+What is the probability of rolling an even number on a fair die?,Aptitude
+A product marked at 1200 is sold for 1020 what is the discount percentage?,Aptitude
+The ages of two people are in ratio 4 to 5 and total 45 find the younger age.,Aptitude
+If 15 percent of a number is 60 what is the number?,Aptitude
+How many ways can three people sit in a row?,Aptitude
+A car covers 240 km at 60 km per hour how much time does it take?,Aptitude
+If x plus 7 equals 19 what is x?,Aptitude
+What is the compound interest on 1000 at 10 percent for one year?,Aptitude
+In a class 40 percent of 50 students passed how many passed?,Aptitude
+Two pipes fill a tank in 6 and 3 hours how long together?,Aptitude
+Find the missing term 5 10 20 40 __.,Aptitude
+If the cost price is 400 and selling price is 460 what is the profit percent?,Aptitude
+A bag has 4 red and 6 blue balls what is the chance of picking red?,Aptitude
+How many days will 8 machines take if 4 machines take 12 days?,Aptitude
+Divide 720 in the ratio 2 to 3.,Aptitude
+What percentage of 250 is 35?,Aptitude
+The perimeter of a square is 36 cm what is its area?,Aptitude
