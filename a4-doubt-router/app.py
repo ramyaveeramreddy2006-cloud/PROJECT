@@ -258,6 +258,90 @@ class FeedbackRequest(BaseModel):
     corrected_topic: str | None = None
 
 
+class AssistantRequest(BaseModel):
+    message: str
+
+
+_TOPIC_GUIDES: dict[str, list[tuple[tuple[str, ...], str]]] = {
+    "Python basics": [
+        (
+            ("list", "tuple"),
+            "Lists are mutable (`[1, 2]`) — you can append, remove, or change items. Tuples are immutable (`(1, 2)`), slightly faster, and safe to use as dictionary keys.",
+        ),
+        (
+            ("dict", "dictionary", "key"),
+            "A Python `dict` stores `key: value` pairs using a hash table for O(1) average lookup. Use `.get(key, default)` to avoid `KeyError`.",
+        ),
+        (
+            ("loop", "for", "while"),
+            "Use `for` when iterating over a known sequence or `range()`, and `while` when repeating until a condition becomes false. Remember to update your loop variable to prevent infinite loops.",
+        ),
+        (
+            ("function", "def", "return"),
+            "Define reusable logic with `def name(params):`. Prefer `return` over `print()` when the caller needs to use the result.",
+        ),
+    ],
+    "DSA": [
+        (
+            ("linked list", "reverse"),
+            "To reverse a singly linked list iteratively in O(n) time and O(1) space: keep `prev = None`, `curr = head`, save `nxt = curr.next`, set `curr.next = prev`, then advance both pointers.",
+        ),
+        (
+            ("binary search", "log n"),
+            "Binary search works on **sorted** data. Compare the target with `mid`: if smaller, search the left half; if larger, search the right half. Halving the range each step gives O(log n) time.",
+        ),
+        (
+            ("dynamic programming", "dp", "memo"),
+            "Dynamic Programming applies when a problem has overlapping subproblems and optimal substructure. Start with recursion + memoization (top-down), then convert to an iterative table (bottom-up).",
+        ),
+        (
+            ("stack", "queue", "heap", "priority"),
+            "Stack = LIFO (undo, DFS). Queue = FIFO (BFS, scheduling). Heap / Priority Queue gives O(log n) insert and O(1) min/max peek (Dijkstra, top-k).",
+        ),
+    ],
+    "Aptitude": [
+        (
+            ("speed", "distance", "time", "train"),
+            "Use the core formula: **Speed = Distance / Time**. Convert units carefully (km/h to m/s: multiply by `5/18`; m/s to km/h: multiply by `18/5`).",
+        ),
+        (
+            ("percent", "profit", "loss", "discount"),
+            "Percentage change = `(New - Old) / Old × 100`. Profit % is always calculated on Cost Price (CP), while discount % is calculated on Marked Price (MP).",
+        ),
+        (
+            ("ratio", "proportion", "average"),
+            "Average = `Sum of observations / Count`. For weighted averages or mixtures, multiply each group value by its size before dividing by the total count.",
+        ),
+        (
+            ("probability", "permutation", "combination"),
+            "Probability = `Favorable outcomes / Total outcomes` (between 0 and 1). Use **Permutation** when order matters, and **Combination** when order does not.",
+        ),
+    ],
+}
+
+
+def _build_assistant_reply(message: str, topic: str, confidence: float, low_confidence: bool) -> str:
+    lower = message.lower()
+    hint = None
+    for keywords, explanation in _TOPIC_GUIDES.get(topic, []):
+        if any(k in lower for k in keywords):
+            hint = explanation
+            break
+    if hint is None:
+        if topic == "Python basics":
+            hint = "Start by breaking the problem into inputs, variables, and expected output. Test a tiny example in Python first, then generalize with a loop or function."
+        elif topic == "DSA":
+            hint = "First write a brute-force solution and check its time/space complexity. Then look for a better data structure (hash map, stack, queue, heap) or pattern (two pointers, sliding window, binary search, DP)."
+        else:
+            hint = "Write down the given values, identify the exact quantity asked, check unit consistency, and plug into the core formula step by step."
+
+    if low_confidence:
+        prefix = f"I routed this to **{topic}** ({confidence}% confidence — low, so a mentor may review it)."
+    else:
+        prefix = f"I routed this to **{topic}** ({confidence}% confidence)."
+    return f"{prefix}\n\n{hint}\n\nFollow-up: Try writing a quick attempt or share where you got stuck, and I'll guide the next step."
+
+
 def _explain_prediction(text: str, predicted_topic: str, top_k: int = 5) -> list[str]:
     """Return top contributing words/n-grams from the input text for the predicted topic."""
     vectorizer = _model.named_steps["tfidf"]
@@ -408,6 +492,27 @@ def api_feedback(
             ),
         )
     return {"status": "saved"}
+
+
+@app.post("/api/assistant")
+def api_assistant(payload: AssistantRequest) -> dict[str, object]:
+    text = payload.message.strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Message must not be empty.")
+    prediction = str(_model.predict([text])[0])
+    probs = _model.predict_proba([text])[0]
+    classes = [str(c) for c in _model.classes_]
+    prob_map = {cls: round(float(p) * 100, 1) for cls, p in zip(classes, probs)}
+    confidence = prob_map[prediction]
+    low_confidence = confidence < 50.0
+    reply = _build_assistant_reply(text, prediction, confidence, low_confidence)
+    return {
+        "topic": prediction,
+        "confidence": confidence,
+        "low_confidence": low_confidence,
+        "top_keywords": _explain_prediction(text, prediction),
+        "reply": reply,
+    }
 
 
 @app.get("/api/history")
@@ -834,6 +939,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div class="subtabs">
         <button class="subtab active" id="subtab-router" onclick="setDashTab('router')">Doubt Router</button>
+        <button class="subtab" id="subtab-assistant" onclick="setDashTab('assistant')">AI Assistant</button>
         <button class="subtab" id="subtab-eval" onclick="setDashTab('eval')">Model Evaluation</button>
         <button class="subtab" id="subtab-dataset" onclick="setDashTab('dataset')">Dataset Explorer (72)</button>
       </div>
@@ -858,6 +964,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <p style="margin-bottom:12px;">Saved per account in SQLite.</p>
           <div id="history-list" style="font-size:13px; color:var(--muted);">No routed questions yet.</div>
         </div>
+      </div>
+
+      <!-- AI ASSISTANT PANEL -->
+      <div id="panel-assistant" class="card" style="display:none;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+          <div>
+            <h3>Consistency.AI Study Assistant</h3>
+            <p>Ask any Python, DSA, or Aptitude doubt. The ML router classifies your topic first, then the assistant gives tailored guidance.</p>
+          </div>
+          <button class="btn btn-outline" type="button" onclick="clearChat()">Clear Chat</button>
+        </div>
+        <div id="chat-log" style="max-height:360px; overflow-y:auto; padding:14px; background:var(--bg); border:1px solid var(--border); border-radius:12px; margin-bottom:12px;">
+          <div style="font-size:13px; color:var(--muted);">Hi! I'm your Consistency.AI Study Assistant. Ask me a question about Python basics, DSA, or Aptitude to get started.</div>
+        </div>
+        <div class="chips" style="margin-bottom:10px;">
+          <button class="chip" type="button" onclick="askAssistantQuick('What is the difference between a list and a tuple?')">List vs tuple</button>
+          <button class="chip" type="button" onclick="askAssistantQuick('How do I reverse a linked list?')">Reverse linked list</button>
+          <button class="chip" type="button" onclick="askAssistantQuick('A train travels 120 km in 2 hours. What is its speed?')">Train speed problem</button>
+        </div>
+        <form onsubmit="sendAssistant(event)" style="display:flex; gap:10px;">
+          <input id="chat-input" type="text" placeholder="Type your doubt here..." style="flex:1; padding:10px 12px; border:1.5px solid #cbd5e1; border-radius:10px; font-size:14px;" />
+          <button class="btn btn-primary" type="submit">Send</button>
+        </form>
       </div>
 
       <!-- EVALUATION PANEL -->
@@ -1003,10 +1132,50 @@ HTML_PAGE = r"""<!DOCTYPE html>
     }
 
     function setDashTab(tab) {
-      ['router', 'eval', 'dataset'].forEach(t => {
+      ['router', 'assistant', 'eval', 'dataset'].forEach(t => {
         document.getElementById('subtab-' + t).classList.toggle('active', t === tab);
         document.getElementById('panel-' + t).style.display = t === tab ? (t === 'router' ? 'grid' : 'block') : 'none';
       });
+    }
+
+    function clearChat() {
+      document.getElementById('chat-log').innerHTML =
+        '<div style="font-size:13px; color:var(--muted);">Chat cleared. Ask another Python, DSA, or Aptitude doubt!</div>';
+    }
+
+    function askAssistantQuick(text) {
+      document.getElementById('chat-input').value = text;
+      sendAssistant(new Event('submit'));
+    }
+
+    async function sendAssistant(e) {
+      e.preventDefault();
+      const input = document.getElementById('chat-input');
+      const msg = input.value.trim();
+      if (!msg) return;
+      input.value = '';
+      const log = document.getElementById('chat-log');
+      log.innerHTML += `
+        <div style="margin:8px 0; display:flex; justify-content:flex-end;">
+          <div style="background:var(--blue); color:#fff; padding:10px 14px; border-radius:12px 12px 2px 12px; max-width:80%; font-size:14px;">${msg}</div>
+        </div>
+      `;
+      const res = await fetch('/api/assistant', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message: msg })
+      });
+      const data = await res.json();
+      const formatted = (data.reply || data.detail || 'Error').replace(/\n/g, '<br/>').replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>');
+      const badge = data.topic ? `<div style="margin-bottom:6px;"><span class="${badgeClass(data.topic)}">${data.topic} · ${data.confidence}%</span></div>` : '';
+      log.innerHTML += `
+        <div style="margin:8px 0; display:flex; justify-content:flex-start;">
+          <div style="background:#fff; border:1px solid var(--border); padding:10px 14px; border-radius:12px 12px 12px 2px; max-width:85%; font-size:14px; line-height:1.5;">
+            ${badge}${formatted}
+          </div>
+        </div>
+      `;
+      log.scrollTop = log.scrollHeight;
     }
 
     function setQuestion(text) {
