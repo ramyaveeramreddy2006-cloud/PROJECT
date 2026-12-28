@@ -694,6 +694,41 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .card p { font-size: 14px; color: var(--muted); line-height: 1.55; }
 
     .auth-wrap { max-width: 440px; margin: 32px auto; }
+    #view-login.active { display: block; }
+    .auth-screen {
+      min-height: calc(100vh - 145px);
+      display: grid;
+      grid-template-columns: minmax(340px, 1fr) minmax(360px, 1fr);
+      align-items: center;
+      gap: clamp(32px, 7vw, 110px);
+      padding: 24px clamp(8px, 4vw, 64px) 48px;
+    }
+    .auth-panel { width: min(100%, 480px); margin: 0 auto; }
+    .auth-heading { font-size: clamp(32px, 3vw, 42px); letter-spacing: -1.5px; margin-bottom: 6px; }
+    .auth-subtitle { color: var(--muted); margin-bottom: 30px; }
+    .auth-screen .auth-tabs { max-width: 100%; }
+    .auth-screen .field input { height: 52px; border: 1px solid #dce2eb; border-radius: 12px; padding: 0 16px; }
+    .auth-screen .field label { font-size: 14px; font-weight: 500; margin-bottom: 8px; }
+    .auth-screen #auth-submit { height: 54px; border-radius: 12px; margin-top: 8px; font-size: 16px; box-shadow: 0 5px 12px rgba(47, 79, 238, .2); }
+    .auth-screen .auth-tabs { display: none; }
+    .auth-side {
+      min-height: 510px; position: relative; overflow: hidden; display: grid; place-items: center;
+      border-radius: 28px; background: radial-gradient(ellipse at 50% 48%, #e5eaff 0 37%, transparent 38%), #f8f9fc;
+    }
+    .study-orbit { position: absolute; width: 76%; aspect-ratio: 1; border: 1px solid #d7def7; border-radius: 50%; }
+    .study-card { position: absolute; z-index: 1; width: 210px; padding: 22px; background: white; border: 1px solid #e7eaf1; border-radius: 20px; box-shadow: 0 20px 55px #3547751a; text-align: center; }
+    .study-card h3 { margin: 9px 0 5px; font-size: 18px; }
+    .study-card p { color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .study-icon { width: 72px; height: 72px; display: grid; place-items: center; margin: auto; border-radius: 22px; color: white; font-size: 30px; font-weight: 800; background: linear-gradient(145deg, #3158f5, #8199ff); transform: rotate(-6deg); }
+    .study-chip { position: absolute; z-index: 2; padding: 13px 17px; background: white; border: 1px solid #e7eaf1; border-radius: 15px; box-shadow: 0 12px 32px #35477518; color: #35415e; font-size: 13px; font-weight: 700; }
+    .study-chip.one { top: 18%; left: 8%; transform: rotate(-7deg); }
+    .study-chip.two { right: 7%; bottom: 19%; transform: rotate(6deg); }
+    .study-chip.three { left: 8%; bottom: 15%; color: #3158f5; }
+    @media (max-width: 820px) {
+      .auth-screen { grid-template-columns: 1fr; padding: 12px 4px 40px; }
+      .auth-side { display: none; }
+      .auth-panel { max-width: 480px; }
+    }
     .auth-tabs {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -895,7 +930,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
     <!-- LOGIN / REGISTER VIEW -->
     <section id="view-login" class="view">
-      <div class="auth-wrap card">
+      <div class="auth-screen">
+      <div class="auth-panel">
+        <h1 class="auth-heading" id="auth-heading">Welcome back</h1>
+        <p class="auth-subtitle" id="auth-subtitle">Log in to continue your progress</p>
         <div class="auth-tabs">
           <button class="auth-tab active" id="tab-login" onclick="setAuthMode('login')">Sign In</button>
           <button class="auth-tab" id="tab-register" onclick="setAuthMode('register')">Create Account</button>
@@ -918,12 +956,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <button class="btn btn-primary" style="width:100%;" type="submit" id="auth-submit">Sign In</button>
         </form>
 
-        <div style="margin-top:16px; padding-top:14px; border-top:1px solid var(--border); font-size:13px; color:var(--muted);">
-          <strong>Quick Reviewer Access:</strong>
-          <button class="btn btn-outline" style="width:100%; margin-top:8px;" type="button" onclick="fillDemo()">
-            Use Demo Account (demo@consistency.ai / demo1234)
-          </button>
-        </div>
+        <p style="text-align:center; margin-top:22px; color:var(--muted); font-size:14px;" id="auth-switch">New to Consistency.AI? <button class="btn btn-ghost" type="button" onclick="setAuthMode('register')" style="padding:0;color:var(--blue);">Create account</button></p>
+        <button class="btn btn-ghost" type="button" onclick="fillDemo()" style="display:block;margin:14px auto 0;color:var(--muted);font-size:12px;">Fill demo account</button>
+      </div>
+      <div class="auth-side" aria-hidden="true">
+        <div class="study-orbit"></div><div class="study-card"><div class="study-icon">?</div><h3>Keep learning</h3><p>Your questions find the right learning path.</p></div>
+        <span class="study-chip one">📘 Python basics</span><span class="study-chip two">⌘ DSA</span><span class="study-chip three">✓ Aptitude</span>
+      </div>
       </div>
     </section>
 
@@ -1088,6 +1127,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       document.getElementById('tab-register').classList.toggle('active', mode === 'register');
       document.getElementById('name-field').style.display = mode === 'register' ? 'block' : 'none';
       document.getElementById('auth-submit').textContent = mode === 'register' ? 'Create Account' : 'Sign In';
+      document.getElementById('auth-heading').textContent = mode === 'register' ? 'Create account' : 'Welcome back';
+      document.getElementById('auth-subtitle').textContent = mode === 'register' ? 'Start routing your learning questions' : 'Log in to continue your progress';
+      document.getElementById('auth-switch').innerHTML = mode === 'register' ? 'Already have an account? <button class="btn btn-ghost" type="button" onclick="setAuthMode(\'login\')" style="padding:0;color:var(--blue);">Log in</button>' : 'New to Consistency.AI? <button class="btn btn-ghost" type="button" onclick="setAuthMode(\'register\')" style="padding:0;color:var(--blue);">Create account</button>';
       const alertEl = document.getElementById('auth-alert');
       alertEl.className = 'alert';
       alertEl.textContent = '';
